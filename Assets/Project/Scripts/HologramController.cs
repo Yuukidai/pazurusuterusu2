@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.InputSystem;
 
+[DefaultExecutionOrder(-120)]
 public class HologramController : MonoBehaviour
 {
     [SerializeField] Transform player;       // 本体
@@ -20,7 +21,19 @@ public class HologramController : MonoBehaviour
     int index;
 
     InputAction recordAct, playAct, onOffAct, stopAct;
-    GUIStyle style;
+    public bool Recording => isRecording;
+    public bool Playing => isPlaying;
+    public bool Paused => isStopped && isPlaying;
+    public float Seconds => (isRecording ? current.Count : saved.Count) / Hz;
+    public float Elapsed => index / Hz;
+
+    void OnDestroy()
+    {
+        recordAct?.Dispose();
+        playAct?.Dispose();
+        onOffAct?.Dispose();
+        stopAct?.Dispose();
+    }
 
     public bool IsVisible => isPlaying && isOn;   // 敵に見える状態か
     public Vector3 Position => transform.position;
@@ -53,14 +66,13 @@ public class HologramController : MonoBehaviour
 
     void Start()
     {
-        QualitySettings.vSyncCount = 0;
         Application.targetFrameRate = 60;
-        Application.targetFrameRate = 60;//全力で書き込んでいてファンがかなり回っていたため60fpsとして上限を定めることにした
         UpdateVisual();
     }
 
     void Update()
     {
+        if (!StageFlow.Playing) return;
         if (recordAct.WasPressedThisFrame()) ToggleRecord();
         if (playAct.WasPressedThisFrame()) StartPlay();
         if (onOffAct.WasPressedThisFrame() && isPlaying) isOn = !isOn;           // 表示だけ切り替える
@@ -76,6 +88,7 @@ public class HologramController : MonoBehaviour
     {
         if (isRecording)
         {
+            StageAudio.Play(Cue.Save);
             isRecording = false;
             if (current.Count >= 8) saved = current;   // 短すぎる記録は捨てる
             return;
@@ -83,6 +96,7 @@ public class HologramController : MonoBehaviour
         if (isPlaying) return;   // 再生中は記録しない(仕様どおり)
         current = new List<Sample>();
         timer = 0f;
+        StageAudio.Play(Cue.Record);
         isRecording = true;
     }
 
@@ -99,6 +113,7 @@ public class HologramController : MonoBehaviour
     void StartPlay()
     {
         if (isRecording || saved.Count < 2) return;
+        StageAudio.Play(Cue.Replay);
         isPlaying = true;
         isStopped = false;
         isOn = true;
@@ -114,7 +129,7 @@ public class HologramController : MonoBehaviour
         {
             timer -= 1f / Hz;
             index++;
-            if (index >= saved.Count - 1) { isPlaying = false; return; } // 最後まで進んだら消える
+            if (index >= saved.Count) { isPlaying = false; return; } // 最後まで進んだら消える
         }
         Apply(index);
     }
@@ -130,23 +145,4 @@ public class HologramController : MonoBehaviour
         projection.SetActive(isPlaying && isOn);
     }
 
-    // 画面左上に状態を表示(確認用)
-    void OnGUI()
-    {
-        if (style == null)
-        {
-            style = new GUIStyle(GUI.skin.box);
-            style.fontSize = 28;
-            style.alignment = TextAnchor.MiddleLeft;
-            style.normal.textColor = Color.white;
-        }
-
-        string s;
-        if (isRecording) s = "REC " + (current.Count / Hz).ToString("0.0") + "s";
-        else if (isPlaying) s = isStopped ? "PLAY: STOP" : (isOn ? "PLAY: ON" : "PLAY: OFF");
-        else if (saved.Count > 0) s = "READY " + (saved.Count / Hz).ToString("0.0") + "s";
-        else s = "NO RECORD";
-
-        GUI.Box(new Rect(10, 10, 360, 50), s, style);
-    }
 }

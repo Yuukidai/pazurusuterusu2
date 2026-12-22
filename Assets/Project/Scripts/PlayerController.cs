@@ -1,6 +1,7 @@
 using UnityEngine;
 using UnityEngine.InputSystem;
 
+[DefaultExecutionOrder(-150)]
 [RequireComponent(typeof(CharacterController))]
 public class PlayerController : MonoBehaviour
 {
@@ -28,8 +29,12 @@ public class PlayerController : MonoBehaviour
     void OnEnable() { move.Enable(); }
     void OnDisable() { move.Disable(); }
 
+    float stride;
+    void OnDestroy() => move?.Dispose();
+
     void Update()
     {
+        if (!StageFlow.Playing) return;
         Vector2 v = move.ReadValue<Vector2>();
 
         // カメラの向きを水平に直して、それを基準に動く
@@ -37,7 +42,14 @@ public class PlayerController : MonoBehaviour
         Vector3 r = cam.right; r.y = 0; r.Normalize();
         Vector3 dir = Vector3.ClampMagnitude(f * v.y + r * v.x, 1f);
 
+        Vector3 before = transform.position;
         cc.Move(dir * speed * Time.deltaTime);
+        stride += Vector3.Distance(before, transform.position);
+        if (stride >= 1.45f)
+        {
+            stride = 0;
+            StageAudio.Play(Cue.Step);
+        }
 
         // 進む方向を向く
         if (dir.sqrMagnitude > 0.01f)

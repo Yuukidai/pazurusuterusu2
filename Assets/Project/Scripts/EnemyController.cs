@@ -1,9 +1,11 @@
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 [RequireComponent(typeof(CharacterController))]
 public class EnemyController : MonoBehaviour
 {
+    public enum Mode { Patrol, Alert, Chase, Search }
+    enum Target { None, Body, Projection }
+
     [Header("参照")]
     [SerializeField] Transform player;
     [SerializeField] HologramController hologram;
@@ -11,152 +13,182 @@ public class EnemyController : MonoBehaviour
     [SerializeField] LayerMask wallMask;
 
     [Header("視界")]
-    [SerializeField] float viewRange = 7f;
-    [SerializeField, Range(10f, 90f)] float viewHalfAngle = 35f;
+    [SerializeField, Min(1)] float viewRange = 7f;
+    [SerializeField, Range(10, 90)] float viewHalfAngle = 35f;
+    [SerializeField, Min(1)] float maxAlert = 100;
+    [SerializeField, Min(1)] float riseRate = 80;
+    [SerializeField, Min(1)] float fallRate = 40;
+    [SerializeField, Min(0)] float lossGrace = 0.35f;
+    [SerializeField, Min(0)] float loseTime = 1f;
+    [SerializeField, Min(0)] float searchLimit = 4f;
+    [SerializeField, Min(0)] float inspectTime = 1.8f;
 
-    [Header("動き")]
+    [Header("移動")]
     [SerializeField] float patrolSpeed = 2f;
     [SerializeField] float chaseSpeed = 4f;
+    [SerializeField] float searchSpeed = 2.5f;
     [SerializeField] float turnSpeed = 8f;
-    [SerializeField] float catchDistance = 1.3f;
-    [SerializeField] float loseTime = 2f;
+    [SerializeField] float catchDistance = 1.1f;
+
+    public Mode State { get; private set; }
+    public float AlertFraction => alert / maxAlert;
+    public float Range => viewRange;
+    public float HalfAngle => viewHalfAngle;
+    public LayerMask Walls => wallMask;
 
     CharacterController cc;
-    LineRenderer line;
     int wpIndex;
-    bool chasing;
+    Target tracked;
     Vector3 lastSeen;
-    float lostTimer;
-    bool gameOver;
-    float overTimer;
-    string overText = "";
-    GUIStyle bigStyle;
+    float alert, lostTimer, searchTime, inspecting;
+    UnityEngine.AI.NavMeshPath path;
+    readonly Vector3[] corners = new Vector3[24];
+    int corner, cornerCount;
 
     void Awake()
     {
         cc = GetComponent<CharacterController>();
-
-        // 視界の輪郭を線で表示する(仮の見た目)
-        line = gameObject.AddComponent<LineRenderer>();
-        line.useWorldSpace = true;
-        line.loop = true;
-        line.widthMultiplier = 0.08f;
-        line.material = new Material(Shader.Find("Sprites/Default"));
+        path = new UnityEngine.AI.NavMeshPath();
     }
 
     void Update()
     {
-        if (gameOver)
+        if (!StageFlow.Playing) return;
+        Target visible = SelectTarget();
+        if (visible != Target.None)
         {
-            overTimer += Time.deltaTime;
-            if (overTimer > 1.5f)
-                SceneManager.LoadScene(SceneManager.GetActiveScene().buildIndex);
-            return;
+            tracked = visible;
+            lastSeen = visible == Target.Body ? player.position : hologram.Position;
+            lostTimer = 0;
+            if (State == Mode.Patrol) Enter(Mode.Alert);
+            else if (State == Mode.Search) Enter(Mode.Chase);
         }
-
-        // 見えている相手を探す(本体は常に、ホログラムはONのときだけ)
-        bool seesPlayer = CanSee(player.position);
-        bool seesHolo = hologram != null && hologram.IsVisible && CanSee(hologram.Position);
-
-        if (seesPlayer || seesHolo)
-        {
-            Vector3 target;
-            if (seesPlayer && seesHolo)
-                target = FlatDist(player.position) < FlatDist(hologram.Position) ? player.position : hologram.Position;
-            else
-                target = seesPlayer ? player.position : hologram.Position;
-
-            lastSeen = target;
-            chasing = true;
-            lostTimer = 0f;
-        }
-        else if (chasing)
+        else
         {
             lostTimer += Time.deltaTime;
-            if (lostTimer > loseTime) chasing = false;   // 見失ったので巡回に戻る
+            alert = Mathf.Max(0, alert - fallRate * Time.deltaTime);
         }
 
-        if (chasing)
+        switch (State)
         {
-            MoveToward(lastSeen, chaseSpeed);
-        }
-        else if (waypoints != null && waypoints.Length > 0)
-        {
-            Vector3 wp = waypoints[wpIndex].position;
-            if (FlatDist(wp) < 0.3f) wpIndex = (wpIndex + 1) % waypoints.Length;
-            MoveToward(wp, patrolSpeed);
+            case Mode.Patrol:
+                Patrol();
+                break;
+            case Mode.Alert:
+                if (visible != Target.None)
+                {
+                    Face(lastSeen);
+                    alert = Mathf.Min(maxAlert, alert + riseRate * Time.deltaTime);
+                    if (alert >= maxAlert) Enter(Mode.Chase);
+                }
+                else if (alert <= 0) Enter(Mode.Patrol);
+                else if (lostTimer >= lossGrace) Enter(Mode.Search);
+                break;
+            case Mode.Chase:
+                if (visible != Target.None) alert = maxAlert;
+                MoveToward(lastSeen, chaseSpeed);
+                if (visible == Target.None && lostTimer >= loseTime) Enter(Mode.Search);
+                break;
+            case Mode.Search:
+                searchTime += Time.deltaTime;
+                if (FlatDist(lastSeen) > 0.32f) MoveToward(lastSeen, searchSpeed);
+                else
+                {
+                    inspecting += Time.deltaTime;
+                    transform.Rotate(0, 150 * Time.deltaTime, 0);
+                }
+                if (searchTime >= searchLimit || inspecting >= inspectTime) Enter(Mode.Patrol);
+                break;
         }
 
-        // 近づかれたらゲームオーバー
-        if (FlatDist(player.position) < catchDistance)
-            GameOver("本体が捕まった");
-        else if (hologram != null && hologram.IsVisible && FlatDist(hologram.Position) < catchDistance)
-            GameOver("ホログラムが消された");
+        if (CanCatch(player.position)) StageFlow.Capture(false);
+        else if (hologram.IsVisible && CanCatch(hologram.Position)) StageFlow.Capture(true);
     }
 
-    void LateUpdate() { DrawCone(); }
+    void Enter(Mode mode)
+    {
+        State = mode;
+        switch (mode)
+        {
+            case Mode.Alert:
+                StageAudio.Play(Cue.Alert);
+                break;
+            case Mode.Chase:
+                alert = maxAlert;
+                StageAudio.Play(Cue.Chase);
+                break;
+            case Mode.Search:
+                searchTime = inspecting = 0;
+                break;
+            case Mode.Patrol:
+                tracked = Target.None;
+                alert = 0;
+                PlanReturn();
+                break;
+        }
+    }
+
+    Target SelectTarget()
+    {
+        bool body = CanSee(player.position);
+        bool projection = hologram.IsVisible && CanSee(hologram.Position);
+        if (body && projection)
+        {
+            if (tracked != Target.None) return tracked;
+            return FlatDist(player.position) <= FlatDist(hologram.Position) ? Target.Body : Target.Projection;
+        }
+        if (body) return Target.Body;
+        return projection ? Target.Projection : Target.None;
+    }
 
     float FlatDist(Vector3 p)
     {
-        Vector3 d = p - transform.position;
-        d.y = 0;
-        return d.magnitude;
+        p.y = transform.position.y;
+        return Vector3.Distance(p, transform.position);
     }
+
+    bool CanCatch(Vector3 p) => FlatDist(p) < catchDistance &&
+        !Physics.Linecast(transform.position, p, wallMask);
 
     bool CanSee(Vector3 p)
     {
-        Vector3 to = p - transform.position;
-        Vector3 flat = new Vector3(to.x, 0, to.z);
-        if (flat.magnitude > viewRange) return false;
-        if (Vector3.Angle(transform.forward, flat) > viewHalfAngle) return false;
-        // 壁で遮られていないか
-        return !Physics.Raycast(transform.position, to.normalized, to.magnitude, wallMask);
+        Vector3 delta = p - transform.position;
+        delta.y = 0;
+        return delta.magnitude <= viewRange && Vector3.Angle(transform.forward, delta) <= viewHalfAngle
+            && !Physics.Linecast(transform.position, p, wallMask);
+    }
+
+    // Plan only when returning from an investigation, never through cover during sight checks.
+    void PlanReturn()
+    {
+        corner = cornerCount = 0;
+        if (waypoints.Length == 0) return;
+        if (UnityEngine.AI.NavMesh.CalculatePath(transform.position, waypoints[wpIndex].position,
+            UnityEngine.AI.NavMesh.AllAreas, path))
+            cornerCount = path.GetCornersNonAlloc(corners);
+    }
+
+    void Patrol()
+    {
+        if (waypoints.Length == 0) return;
+        while (corner < cornerCount && FlatDist(corners[corner]) < 0.22f) corner++;
+        Vector3 point = corner < cornerCount ? corners[corner] : waypoints[wpIndex].position;
+        if (FlatDist(point) < 0.22f) wpIndex = (wpIndex + 1) % waypoints.Length;
+        else MoveToward(point, patrolSpeed);
+    }
+
+    void Face(Vector3 target)
+    {
+        Vector3 dir = target - transform.position;
+        dir.y = 0;
+        if (dir.sqrMagnitude > 0.001f)
+            transform.rotation = Quaternion.Slerp(transform.rotation, Quaternion.LookRotation(dir), turnSpeed * Time.deltaTime);
     }
 
     void MoveToward(Vector3 target, float speed)
     {
-        Vector3 dir = target - transform.position;
-        dir.y = 0;
-        if (dir.sqrMagnitude < 0.01f) return;
-        dir.Normalize();
-        cc.Move(dir * speed * Time.deltaTime);
-        transform.rotation = Quaternion.Slerp(transform.rotation, Quaternion.LookRotation(dir), turnSpeed * Time.deltaTime);
-    }
-
-    void GameOver(string text)
-    {
-        gameOver = true;
-        overText = text;
-    }
-
-    void DrawCone()
-    {
-        int n = 16;
-        line.positionCount = n + 2;
-        Vector3 o = new Vector3(transform.position.x, 0.05f, transform.position.z);
-        line.SetPosition(0, o);
-        for (int i = 0; i <= n; i++)
-        {
-            float a = Mathf.Lerp(-viewHalfAngle, viewHalfAngle, i / (float)n);
-            Vector3 d = Quaternion.Euler(0, a, 0) * transform.forward;
-            d.y = 0;
-            line.SetPosition(i + 1, o + d.normalized * viewRange);
-        }
-        Color c = chasing ? new Color(1f, 0.25f, 0.2f) : new Color(1f, 0.6f, 0.1f);
-        line.startColor = c;
-        line.endColor = c;
-    }
-
-    void OnGUI()
-    {
-        if (!gameOver) return;
-        if (bigStyle == null)
-        {
-            bigStyle = new GUIStyle(GUI.skin.box);
-            bigStyle.fontSize = 48;
-            bigStyle.alignment = TextAnchor.MiddleCenter;
-            bigStyle.normal.textColor = Color.white;
-        }
-        GUI.Box(new Rect(Screen.width / 2 - 300, Screen.height / 2 - 60, 600, 120), "GAME OVER\n" + overText, bigStyle);
+        Face(target);
+        target.y = transform.position.y;
+        cc.Move(Vector3.ClampMagnitude(target - transform.position, speed * Time.deltaTime));
     }
 }
